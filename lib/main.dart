@@ -8,6 +8,10 @@ const tokutenUrl = 'https://tokuten.baton8.com/';
 const searchUrlPrefix = 'https://www.google.com/search?q=';
 const _memoKey = 'memo_words';
 const _splitKey = 'split_ratio';
+const _zoomKey = 'tokuten_zoom';
+const _zoomMin = 50;
+const _zoomMax = 200;
+const _zoomStep = 10;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,6 +50,7 @@ class _HomePageState extends State<HomePage> {
   SharedPreferences? _prefs;
   List<String> _memos = [];
   double _ratio = 0.5; // 上側（Tokuten）が占める割合
+  int _zoom = 100; // Tokuten のページズーム（%）
   bool _hasSearched = false;
   DateTime? _lastBack;
 
@@ -57,6 +62,10 @@ class _HomePageState extends State<HomePage> {
 
     _tokuten = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        // ページを読み込み直すとズームが外れるので、毎回かけ直す
+        NavigationDelegate(onPageFinished: (_) => _applyZoom()),
+      )
       ..loadRequest(Uri.parse(tokutenUrl));
     _search = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted);
@@ -70,7 +79,26 @@ class _HomePageState extends State<HomePage> {
       _prefs = prefs;
       _memos = prefs.getStringList(_memoKey) ?? [];
       _ratio = prefs.getDouble(_splitKey) ?? 0.5;
+      _zoom = prefs.getInt(_zoomKey) ?? 100;
     });
+    _applyZoom();
+  }
+
+  /// ブラウザのページズーム相当（Ctrl +/- と同様にレイアウトごと拡大縮小する）。
+  void _applyZoom() {
+    _tokuten
+        .runJavaScript(
+          "document.documentElement.style.zoom = '${_zoom / 100}';",
+        )
+        .catchError((_) {}); // 読み込み前などで失敗しても onPageFinished で再適用される
+  }
+
+  void _setZoom(int zoom) {
+    final z = zoom.clamp(_zoomMin, _zoomMax);
+    if (z == _zoom) return;
+    setState(() => _zoom = z);
+    _prefs?.setInt(_zoomKey, z);
+    _applyZoom();
   }
 
   @override
@@ -163,7 +191,7 @@ class _HomePageState extends State<HomePage> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               final total = constraints.maxHeight;
-              const handleHeight = 20.0;
+              const handleHeight = 36.0;
               final topHeight = (total - handleHeight) * _ratio;
               return Column(
                 children: [
@@ -178,6 +206,12 @@ class _HomePageState extends State<HomePage> {
                           .clamp(0.15, 0.85);
                     }),
                     onDragEnd: () => _prefs?.setDouble(_splitKey, _ratio),
+                    trailing: _ZoomControls(
+                      zoom: _zoom,
+                      onZoomOut: () => _setZoom(_zoom - _zoomStep),
+                      onZoomIn: () => _setZoom(_zoom + _zoomStep),
+                      onReset: () => _setZoom(100),
+                    ),
                   ),
                   Expanded(child: _buildMemoPane()),
                 ],
@@ -258,11 +292,13 @@ class _SplitHandle extends StatelessWidget {
     required this.height,
     required this.onDrag,
     required this.onDragEnd,
+    this.trailing,
   });
 
   final double height;
   final void Function(double dy) onDrag;
   final VoidCallback onDragEnd;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -271,18 +307,72 @@ class _SplitHandle extends StatelessWidget {
       onVerticalDragUpdate: (d) => onDrag(d.delta.dy),
       onVerticalDragEnd: (_) => onDragEnd(),
       child: Container(
+        width: double.infinity,
         height: height,
         color: Theme.of(context).colorScheme.surfaceContainerHighest,
-        alignment: Alignment.center,
-        child: Container(
-          width: 40,
-          height: 4,
-          decoration: BoxDecoration(
-            color: Colors.grey,
-            borderRadius: BorderRadius.circular(2),
-          ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.grey,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            if (trailing != null)
+              Positioned(right: 4, top: 0, bottom: 0, child: trailing!),
+          ],
         ),
       ),
+    );
+  }
+}
+
+/// Tokuten のページズーム操作（－ / 倍率表示（タップで100%に戻す） / ＋）
+class _ZoomControls extends StatelessWidget {
+  const _ZoomControls({
+    required this.zoom,
+    required this.onZoomOut,
+    required this.onZoomIn,
+    required this.onReset,
+  });
+
+  final int zoom;
+  final VoidCallback onZoomOut;
+  final VoidCallback onZoomIn;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    const iconConstraints = BoxConstraints.tightFor(width: 36, height: 36);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          icon: const Icon(Icons.zoom_out, size: 20),
+          padding: EdgeInsets.zero,
+          constraints: iconConstraints,
+          tooltip: '縮小',
+          onPressed: zoom > _zoomMin ? onZoomOut : null,
+        ),
+        InkWell(
+          onTap: onReset,
+          borderRadius: BorderRadius.circular(4),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+            child: Text('$zoom%', style: const TextStyle(fontSize: 13)),
+          ),
+        ),
+        IconButton(
+          icon: const Icon(Icons.zoom_in, size: 20),
+          padding: EdgeInsets.zero,
+          constraints: iconConstraints,
+          tooltip: '拡大',
+          onPressed: zoom < _zoomMax ? onZoomIn : null,
+        ),
+      ],
     );
   }
 }
