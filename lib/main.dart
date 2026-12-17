@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -12,6 +15,7 @@ const _zoomKey = 'tokuten_zoom';
 const _zoomMin = 50;
 const _zoomMax = 200;
 const _zoomStep = 10;
+const _pipChannel = MethodChannel('pip'); // 実装は MainActivity.kt
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -54,6 +58,12 @@ class _HomePageState extends State<HomePage> {
   bool _hasSearched = false;
   DateTime? _lastBack;
 
+  bool _inPip = false;
+  double? _fullWidth; // 通常表示時の幅
+  double _pipScale = 1; // 通常表示時に対する PiP の幅の比率
+  double? _pipAspectRatio;
+  Timer? _aspectRatioTimer;
+
   @override
   void initState() {
     super.initState();
@@ -70,7 +80,41 @@ class _HomePageState extends State<HomePage> {
     _search = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted);
 
+    _pipChannel.setMethodCallHandler((call) async {
+      if (call.method == 'modeChanged' && mounted) {
+        setState(() => _inPip = call.arguments as bool);
+      }
+    });
+
     _loadPrefs();
+  }
+
+  /// レイアウトのたびに呼ばれ、PiP の縮小率と縦横比を現在のサイズに合わせる。
+  void _syncPip(double width, double tokutenHeight) {
+    final state = WidgetsBinding.instance.lifecycleState;
+    // PiP への移行中は先にウィンドウが縮むことがあるので、操作中のサイズだけを使う
+    if (!_inPip && (state == null || state == AppLifecycleState.resumed)) {
+      _fullWidth = width;
+      _updatePipAspectRatio(width / tokutenHeight);
+    }
+
+    final scale = _inPip ? width / (_fullWidth ?? width) : 1.0;
+    if (scale != _pipScale) {
+      _pipScale = scale;
+      _applyZoom();
+    }
+  }
+
+  void _updatePipAspectRatio(double ratio) {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (ratio == _pipAspectRatio || !ratio.isFinite || ratio <= 0) return;
+    _pipAspectRatio = ratio;
+    // バーのドラッグ中に毎フレーム送らないようにまとめる
+    _aspectRatioTimer?.cancel();
+    _aspectRatioTimer = Timer(
+      const Duration(milliseconds: 200),
+      () => _pipChannel.invokeMethod<void>('setAspectRatio', ratio),
+    );
   }
 
   Future<void> _loadPrefs() async {
@@ -85,10 +129,11 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// ブラウザのページズーム相当（Ctrl +/- と同様にレイアウトごと拡大縮小する）。
+  /// PiP 中は、通常表示と同じレイアウトが小窓に収まるようにさらに縮小する。
   void _applyZoom() {
     _tokuten
         .runJavaScript(
-          "document.documentElement.style.zoom = '${_zoom / 100}';",
+          "document.documentElement.style.zoom = '${_zoom / 100 * _pipScale}';",
         )
         .catchError((_) {}); // 読み込み前などで失敗しても onPageFinished で再適用される
   }
@@ -104,6 +149,8 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     WakelockPlus.disable();
+    _pipChannel.setMethodCallHandler(null);
+    _aspectRatioTimer?.cancel();
     _input.dispose();
     _inputFocus.dispose();
     super.dispose();
@@ -192,28 +239,35 @@ class _HomePageState extends State<HomePage> {
             builder: (context, constraints) {
               final total = constraints.maxHeight;
               const handleHeight = 36.0;
-              final topHeight = (total - handleHeight) * _ratio;
+              final topHeight =
+                  _inPip ? total : (total - handleHeight) * _ratio;
+              _syncPip(constraints.maxWidth, topHeight);
+              // PiP 中も WebView を作り直さないよう、ツリーの構造は変えずに隠す
               return Column(
                 children: [
                   SizedBox(
                     height: topHeight,
                     child: WebViewWidget(controller: _tokuten),
                   ),
-                  _SplitHandle(
-                    height: handleHeight,
-                    onDrag: (dy) => setState(() {
-                      _ratio = ((topHeight + dy) / (total - handleHeight))
-                          .clamp(0.15, 0.85);
-                    }),
-                    onDragEnd: () => _prefs?.setDouble(_splitKey, _ratio),
-                    trailing: _ZoomControls(
-                      zoom: _zoom,
-                      onZoomOut: () => _setZoom(_zoom - _zoomStep),
-                      onZoomIn: () => _setZoom(_zoom + _zoomStep),
-                      onReset: () => _setZoom(100),
-                    ),
-                  ),
-                  Expanded(child: _buildMemoPane()),
+                  Offstage(
+                      offstage: _inPip,
+                      child: _SplitHandle(
+                        height: handleHeight,
+                        onDrag: (dy) => setState(() {
+                          _ratio = ((topHeight + dy) / (total - handleHeight))
+                              .clamp(0.15, 0.85);
+                        }),
+                        onDragEnd: () => _prefs?.setDouble(_splitKey, _ratio),
+                        trailing: _ZoomControls(
+                          zoom: _zoom,
+                          onZoomOut: () => _setZoom(_zoom - _zoomStep),
+                          onZoomIn: () => _setZoom(_zoom + _zoomStep),
+                          onReset: () => _setZoom(100),
+                        ),
+                      )),
+                  Expanded(
+                      child:
+                          Offstage(offstage: _inPip, child: _buildMemoPane())),
                 ],
               );
             },
